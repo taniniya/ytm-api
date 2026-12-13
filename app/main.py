@@ -864,26 +864,170 @@ async def auth_refresh(request: Request):
     }
 
 
-def _ytm_authed(request):
-    """YTMusic bound to the caller's Bearer access token, or None.
+# The device-flow (TV / limited-input) OAuth token is tied to the
+# TVHTML5 InnerTube client: authenticated browse under ytmusicapi's
+# WEB_REMIX context returns HTTP 400 "invalid argument" with a real
+# token (verified 2026-12-14; dummy tokens 401 either way, which hid
+# it). TaniRadio's working likes sync uses raw TVHTML5 browse, so
+# /me/* mirrors that instead of ytmusicapi.
+_TV_CTX = {"client": {"clientName": "TVHTML5",
+                      "clientVersion": "7.20240101.01.00",
+                      "hl": "ja", "gl": "JP"}}
 
-    expires_at is set ahead so ytmusicapi never tries to refresh with
-    its default client mid-request; real expiry surfaces as a Google
-    401, which /me/* maps to auth_expired for the player's refresh.
-    """
+
+def _walk(obj, key, out):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == key:
+                out.append(v)
+            _walk(v, key, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _walk(v, key, out)
+
+
+def _tile_info(tile):
+    """(kind, id, title, subtitle, thumb) from a TV tileRenderer."""
+    try:
+        md = tile["metadata"]["tileMetadataRenderer"]
+        run = md["title"]["runs"][0]
+        title = run.get("text") or ""
+        nav = run.get("navigationEndpoint") or {}
+        kind = ident = None
+        if (nav.get("watchEndpoint") or {}).get("videoId"):
+            kind, ident = "song", nav["watchEndpoint"]["videoId"]
+        else:
+            bid = (nav.get("browseEndpoint") or {}).get("browseId") or ""
+            if bid.startswith("VL"):
+                kind, ident = "playlist", bid[2:]
+        if not ident:
+            return None
+        lines = []
+        for line in md.get("lines") or []:
+            for item in (line.get("lineRenderer") or {}).get("items") or []:
+                text = ((item.get("lineItemRenderer") or {})
+                        .get("text") or {}).get("simpleText")
+                if text:
+                    lines.append(text)
+        thumb = ""
+        thumbs = ((tile.get("header") or {}).get("tileHeaderRenderer")
+                  or {}).get("thumbnail", {}).get("thumbnails") or []
+        if thumbs:
+            thumb = thumbs[-1].get("url") or ""
+        return kind, ident, title, lines, thumb
+    except Exception:
+        return None
+
+
+class _TvAuthed:
+    """Authenticated /me/* via TVHTML5 InnerTube (see note above)."""
+
+    def __init__(self, token):
+        self._token = token
+
+    def _post(self, path, payload):
+        req = urllib.request.Request(
+            "https://music.youtube.com/youtubei/v1/%s?key=%s"
+            % (path, MUSIC_KEY),
+            data=json.dumps(payload).encode(),
+            headers={"Authorization": "Bearer " + self._token,
+                     "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = (json.load(e).get("error") or {}).get(
+                    "message") or ""
+            except Exception:
+                pass
+            raise RuntimeError("HTTP %d: %s" % (e.code, detail))
+
+    def _browse(self, browse_id, limit, want):
+        out, seen, resp = [], set(), self._post(
+            "browse", {"context": _TV_CTX, "browseId": browse_id})
+        for _ in range(80):
+            tiles = []
+            _walk(resp, "tileRenderer", tiles)
+            fresh = 0
+            for tile in tiles:
+                info = _tile_info(tile)
+                if not info or info[0] != want or info[1] in seen:
+                    continue
+                seen.add(info[1])
+                out.append(info)
+                fresh += 1
+                if len(out) >= limit:
+                    return out
+            conts = []
+            _walk(resp, "nextContinuationData", conts)
+            cont = next((c["continuation"] for c in conts
+                         if isinstance(c, dict) and c.get("continuation")),
+                        None)
+            if not cont:
+                items = []
+                _walk(resp, "continuationItemRenderer", items)
+                cont = next(
+                    ((c.get("continuationEndpoint", {})
+                      .get("continuationCommand", {}).get("token"))
+                     for c in items
+                     if (c.get("continuationEndpoint", {})
+                         .get("continuationCommand", {}).get("token"))),
+                    None)
+            if not cont or not fresh and not tiles:
+                break
+            resp = self._post("browse",
+                              {"context": _TV_CTX, "continuation": cont})
+        return out
+
+    @staticmethod
+    def _song(info):
+        _kind, vid, title, lines, thumb = info
+        dur = next((x for x in lines
+                    if re.fullmatch(r"(?:\d+:)?\d{1,2}:\d{2}", x)), "")
+        artist = next((x for x in lines if x != dur), "")
+        return {"videoId": vid, "title": title, "artist": artist,
+                "duration": dur,
+                "thumbnails": [{"url": thumb}] if thumb else []}
+
+    def get_liked_songs(self, limit=200):
+        return {"tracks": [self._song(i)
+                           for i in self._browse("VLLM", limit, "song")]}
+
+    def get_library_playlists(self, limit=50):
+        out = []
+        for _kind, pid, title, _lines, thumb in self._browse(
+                "FEmy_youtube", limit, "playlist"):
+            if pid == "LM":
+                continue
+            out.append({"playlistId": pid, "title": title, "count": None,
+                        "thumbnails": [{"url": thumb}] if thumb else []})
+        return out
+
+    def get_playlist(self, playlist_id, limit=200):
+        bid = playlist_id if playlist_id.startswith("VL") \
+            else "VL" + playlist_id
+        return {"title": "",
+                "tracks": [self._song(i)
+                           for i in self._browse(bid, limit, "song")]}
+
+    def rate_song(self, video_id, rating):
+        path = {"LIKE": "like/like", "DISLIKE": "like/dislike",
+                "INDIFFERENT": "like/removelike"}[rating]
+        self._post(path, {"context": _TV_CTX,
+                          "target": {"videoId": video_id}})
+
+
+def _ytm_authed(request):
+    """TVHTML5 client bound to the caller's Bearer token, or None."""
     auth = request.headers.get("authorization") or ""
     if not auth.lower().startswith("bearer "):
         return None
     token = auth[7:].strip()
     if not token:
         return None
-    return YTMusic(
-        auth={"access_token": token, "refresh_token": "player-managed",
-              "scope": "https://www.googleapis.com/auth/youtube",
-              "token_type": "Bearer",
-              "expires_at": int(time.time()) + 3600, "expires_in": 3600},
-        oauth_credentials=_oauth_creds(),
-        language=YTM_LANGUAGE, location=YTM_LOCATION)
+    return _TvAuthed(token)
 
 
 def _me_error(e):
