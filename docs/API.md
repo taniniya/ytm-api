@@ -213,6 +213,8 @@ curl 'http://localhost:8000/debug/extract?id=BryspbM6s3E'
 トークンはサーバーに保存されません。クライアント側で保管し、
 認証が必要なエンドポイントへ毎回
 `Authorization: Bearer <access_token>` で渡してください。
+（下記の ID・パスワード方式だけは例外で、refresh token を
+暗号化してサーバーに保存します。）
 
 ### 手順
 
@@ -275,6 +277,37 @@ curl -X POST http://localhost:8000/auth/refresh \
 ```json
 {"access_token": "...", "expires_at": 1765003600}
 ```
+
+### ID・パスワードログイン（サーバー登録方式）
+
+Google にサインインできない環境（学校の Chromebook 等）向け。
+一度 Google ログインした端末で ID とパスワードを決めて登録すると、
+以後は ID・パスワードだけで同じアカウントとして使えます。
+
+- `POST /auth/register` — `{id, password, refresh_token}`。
+  ID は半角英数字と `_ . -` で 3〜32 文字、パスワードは 6 文字以上。
+  既存 ID の上書きには現在のパスワードが必要です（違えば `409`）。
+  refresh token は Fernet で暗号化して `accounts.json`（0600）に保存され、
+  復号キーは同フォルダの `accounts.key`（0600）に自動生成されます。
+  パスワードは PBKDF2-HMAC-SHA256 ハッシュのみ保存されます。
+  保存先は `YTM_ACCOUNTS_FILE` / `YTM_ACCOUNTS_KEY_FILE` で変更可。
+- `POST /auth/password` — `{id, password}` →
+  `{"ok": true, "id": "...", "session_token": "sess_...", "expires_at": ...}`。
+  セッションは約12時間有効。失敗が続くと `429`（レート制限）。
+  refresh token が失効していると `warning` フィールドが付きます
+  （その場合は家で再ログイン → 再登録）。
+- `POST /auth/session-refresh` — `{session_token}` でセッションを延長
+  （トークンはローテーションされます）。
+- `POST /auth/logout` — `{session_token}` でセッションを無効化。
+
+`/me/*` には `Authorization: Bearer <session_token>` を渡してください。
+サーバー側で保存済み refresh token から access token を取得して
+同じように処理します。
+
+**セキュリティ注意**: パスワードを送るので、必ず HTTPS で公開して
+ください（LAN の http:// のまま使うとパスワードが平文で流れます）。
+`accounts.json` と `accounts.key` はバックアップ対象に含める場合も
+公開リポジトリ等に置かないでください。
 
 ### GET /me/liked
 

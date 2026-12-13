@@ -3,3 +3,4 @@ uvicorn[standard]==0.34.*
 ytmusicapi==1.12.*
 yt-dlp>=2025.1.1
 httpx==0.28.*
+cryptography>=42

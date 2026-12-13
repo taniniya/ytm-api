@@ -743,20 +743,24 @@ def _oauth_creds():
     return None
 
 
-def _home_json(path, body):
-    """POST JSON to the home relay; (status, dict) or None if unconfigured."""
+def _home_json(path, body, headers=None, method="POST", timeout=30):
+    """Call the home relay; (status, dict) or None if unconfigured."""
     base = (os.environ.get("HOME_STREAM_BASE") or "").rstrip("/")
     token = os.environ.get("HOME_STREAM_TOKEN") or ""
     if not base or not token:
         return None
+    hdrs = {"X-Stream-Token": token, "User-Agent": UA}
+    if headers:
+        hdrs.update(headers)
     try:
-        with make_client(timeout=30) as c:
-            r = c.post(base + path, json=body or {},
-                       headers={"X-Stream-Token": token,
-                                "User-Agent": UA})
+        with make_client(timeout=timeout) as c:
+            if method == "GET":
+                r = c.get(base + path, headers=hdrs)
+            else:
+                r = c.post(base + path, json=body or {}, headers=hdrs)
         return r.status_code, r.json()
-    except Exception:
-        return 502, {"error": "home relay unreachable"}
+    except Exception as e:
+        return 502, {"error": "home relay unreachable: %s" % e}
 
 
 def _auth_unavailable():
@@ -862,6 +866,317 @@ async def auth_refresh(request: Request):
         "access_token": raw["access_token"],
         "expires_at": int(time.time()) + int(raw.get("expires_in") or 3600),
     }
+
+
+# ------------------------------------------------- server-registered login
+# ID + password login for places where Google sign-in is unavailable
+# (school Chromebook). Flow: sign in with Google once at home, then
+# register {id, password, refresh_token} from the player; the refresh
+# token is stored ENCRYPTED (Fernet; key in a 0600 file next to the
+# accounts file, never in the repo or logs) and the password only as a
+# PBKDF2-HMAC-SHA256 hash. ID+password login verifies the hash
+# (constant-time), exchanges the stored refresh token server-side, and
+# returns an opaque session token (only its SHA-256 is stored, ~12h
+# expiry). /me/* accepts the session token as Bearer and resolves it
+# here, so likes/playlists/rate work exactly like Google login.
+# Passwords/tokens are never logged. Use over HTTPS only (the Koyeb
+# front end is HTTPS; on a LAN http:// origin the password would cross
+# the network in clear text — the player warns about that).
+# On an instance without the OAuth secret (Koyeb) these endpoints proxy
+# to the home relay exactly like /auth/code etc.
+
+import base64 as _b64
+import threading
+import hashlib as _hashlib
+import hmac as _hmac
+import secrets as _secrets
+
+_ACCOUNTS_PATH = (os.environ.get("YTM_ACCOUNTS_FILE")
+                  or os.path.join(os.getcwd(), "accounts.json"))
+_ACCOUNTS_KEY_PATH = (os.environ.get("YTM_ACCOUNTS_KEY_FILE")
+                      or os.path.join(os.path.dirname(_ACCOUNTS_PATH)
+                                      or ".", "accounts.key"))
+_SESSION_TTL = 12 * 3600
+_accounts_lock = threading.Lock()
+_login_fails = {}          # (id, ip) -> [failure timestamps]
+_access_cache = {}         # session sha256 -> (access_token, expires_at)
+
+
+def _fernet():
+    from cryptography.fernet import Fernet
+    if os.path.isfile(_ACCOUNTS_KEY_PATH):
+        with open(_ACCOUNTS_KEY_PATH, "rb") as f:
+            return Fernet(f.read().strip())
+    key = Fernet.generate_key()
+    fd = os.open(_ACCOUNTS_KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(key)
+    return Fernet(key)
+
+
+def _accounts_load():
+    try:
+        with open(_ACCOUNTS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            data.setdefault("accounts", {})
+            data.setdefault("sessions", {})
+            return data
+    except Exception:
+        pass
+    return {"accounts": {}, "sessions": {}}
+
+
+def _accounts_save(data):
+    tmp = _ACCOUNTS_PATH + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, _ACCOUNTS_PATH)
+    try:
+        os.chmod(_ACCOUNTS_PATH, 0o600)
+    except Exception:
+        pass
+
+
+def _pw_hash(password, salt=None):
+    salt = salt or _secrets.token_bytes(16)
+    dk = _hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 600000)
+    return {"salt": _b64.b64encode(salt).decode(),
+            "hash": _b64.b64encode(dk).decode(), "iters": 600000}
+
+
+def _pw_check(password, rec):
+    try:
+        dk = _hashlib.pbkdf2_hmac(
+            "sha256", password.encode(),
+            _b64.b64decode(rec["salt"]), int(rec.get("iters") or 600000))
+        return _hmac.compare_digest(
+            dk, _b64.b64decode(rec["hash"]))
+    except Exception:
+        return False
+
+
+def _client_ip(request):
+    xff = request.headers.get("x-forwarded-for") or ""
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "?"
+
+
+def _rate_limited(key):
+    now = time.time()
+    fails = [t for t in _login_fails.get(key, []) if now - t < 600]
+    _login_fails[key] = fails
+    return len(fails) >= 5
+
+
+def _rate_fail(key):
+    _login_fails.setdefault(key, []).append(time.time())
+
+
+def _valid_account_id(aid):
+    return bool(re.fullmatch(r"[A-Za-z0-9_.\-]{3,32}", aid or ""))
+
+
+def _proxy_account(request, path, body):
+    """Proxy to home relay when this instance has no OAuth secret."""
+    if _oauth_creds() is not None:
+        return None
+    proxied = _home_json(path, body,
+                         headers={"X-Forwarded-For": _client_ip(request)},
+                         timeout=60)
+    if proxied is None:
+        return _auth_unavailable()
+    return JSONResponse(proxied[1], status_code=proxied[0])
+
+
+async def _json_body(request):
+    try:
+        return await request.json() or {}
+    except Exception:
+        return {}
+
+
+@app.post("/auth/register")
+async def auth_register(request: Request):
+    body = await _json_body(request)
+    proxied = _proxy_account(request, "/auth/register", body)
+    if proxied is not None:
+        return proxied
+    aid = str(body.get("id") or "").strip()
+    password = str(body.get("password") or "")
+    refresh = str(body.get("refresh_token") or "")
+    if not _valid_account_id(aid):
+        return JSONResponse(
+            {"error": "IDは半角英数字と _ . - で3〜32文字にしてね"},
+            status_code=400)
+    if len(password) < 6:
+        return JSONResponse({"error": "パスワードは6文字以上にしてね"},
+                            status_code=400)
+    if not refresh:
+        return JSONResponse(
+            {"error": "先にGoogleログインしてから登録してね"},
+            status_code=400)
+    with _accounts_lock:
+        data = _accounts_load()
+        existing = data["accounts"].get(aid)
+        if existing and not _pw_check(password, existing["pw"]):
+            key = (aid, _client_ip(request))
+            if _rate_limited(key):
+                return JSONResponse(
+                    {"error": "試行回数が多すぎます。少し待ってね"},
+                    status_code=429)
+            _rate_fail(key)
+            return JSONResponse(
+                {"error": "そのIDは登録済み。パスワードが合えば上書きできるよ"},
+                status_code=409)
+        data["accounts"][aid] = {
+            "pw": _pw_hash(password),
+            "refresh_enc": _fernet().encrypt(refresh.encode()).decode(),
+            "updated_at": int(time.time()),
+        }
+        _accounts_save(data)
+    return {"ok": True, "id": aid, "updated": bool(existing)}
+
+
+def _exchange_refresh(refresh):
+    """(access_token, expires_at) or (None, error)."""
+    creds = _oauth_creds()
+    if creds is None:
+        return None, "login is not configured on this server"
+    try:
+        raw = creds.refresh_token(refresh)
+    except Exception as e:
+        return None, "refresh failed: %s" % e
+    if raw.get("error") or not raw.get("access_token"):
+        return None, raw.get("error") or "refresh failed"
+    return raw["access_token"], int(time.time()) + int(
+        raw.get("expires_in") or 3600)
+
+
+def _new_session(data, aid):
+    token = "sess_" + _secrets.token_urlsafe(32)
+    digest = _hashlib.sha256(token.encode()).hexdigest()
+    now = int(time.time())
+    data["sessions"] = {
+        k: v for k, v in data["sessions"].items()
+        if v.get("expires_at", 0) > now}
+    data["sessions"][digest] = {"id": aid, "expires_at": now + _SESSION_TTL}
+    return token, now + _SESSION_TTL
+
+
+@app.post("/auth/password")
+async def auth_password(request: Request):
+    body = await _json_body(request)
+    proxied = _proxy_account(request, "/auth/password", body)
+    if proxied is not None:
+        return proxied
+    aid = str(body.get("id") or "").strip()
+    password = str(body.get("password") or "")
+    key = (aid, _client_ip(request))
+    if _rate_limited(key):
+        return JSONResponse(
+            {"error": "試行回数が多すぎます。10分ほど待ってね"},
+            status_code=429)
+    with _accounts_lock:
+        data = _accounts_load()
+        rec = data["accounts"].get(aid)
+        # Always run a hash check so unknown IDs cost the same time.
+        ok = _pw_check(password, rec["pw"]) if rec else _pw_check(
+            password, _pw_hash("dummy-password", b"\0" * 16))
+        if not rec or not ok:
+            _rate_fail(key)
+            return JSONResponse(
+                {"error": "IDかパスワードが違うよ"}, status_code=401)
+        _login_fails.pop(key, None)
+        token, expires_at = _new_session(data, aid)
+        _accounts_save(data)
+        refresh_enc = rec["refresh_enc"]
+    # Best-effort exchange now so a dead refresh token (e.g. test-mode
+    # 7-day expiry) is reported at login time; the session is still
+    # issued and /me/* will surface the same error cleanly.
+    warning = None
+    try:
+        refresh = _fernet().decrypt(refresh_enc.encode()).decode()
+        access, access_exp = _exchange_refresh(refresh)
+        if access:
+            digest = _hashlib.sha256(token.encode()).hexdigest()
+            _access_cache[digest] = (access, access_exp)
+        else:
+            warning = ("Google側のトークンが切れてるかも"
+                       "（家で再ログイン→再登録してね）")
+    except Exception:
+        warning = "保存トークンを復号できませんでした"
+    out = {"ok": True, "id": aid, "session_token": token,
+           "expires_at": expires_at}
+    if warning:
+        out["warning"] = warning
+    return out
+
+
+@app.post("/auth/session-refresh")
+async def auth_session_refresh(request: Request):
+    body = await _json_body(request)
+    proxied = _proxy_account(request, "/auth/session-refresh", body)
+    if proxied is not None:
+        return proxied
+    token = str(body.get("session_token") or "")
+    digest = _hashlib.sha256(token.encode()).hexdigest()
+    with _accounts_lock:
+        data = _accounts_load()
+        sess = data["sessions"].get(digest)
+        if not sess or sess.get("expires_at", 0) <= time.time():
+            return JSONResponse({"error": "auth_expired"}, status_code=401)
+        del data["sessions"][digest]
+        _access_cache.pop(digest, None)
+        new_token, expires_at = _new_session(data, sess["id"])
+        _accounts_save(data)
+    return {"ok": True, "id": sess["id"], "session_token": new_token,
+            "expires_at": expires_at}
+
+
+@app.post("/auth/logout")
+async def auth_logout(request: Request):
+    body = await _json_body(request)
+    proxied = _proxy_account(request, "/auth/logout", body)
+    if proxied is not None:
+        return proxied
+    token = str(body.get("session_token") or "")
+    digest = _hashlib.sha256(token.encode()).hexdigest()
+    with _accounts_lock:
+        data = _accounts_load()
+        data["sessions"].pop(digest, None)
+        _access_cache.pop(digest, None)
+        _accounts_save(data)
+    return {"ok": True}
+
+
+def _resolve_session(token):
+    """Session token -> Google access token, or None."""
+    digest = _hashlib.sha256(token.encode()).hexdigest()
+    cached = _access_cache.get(digest)
+    if cached and cached[1] > time.time() + 60:
+        return cached[0]
+    with _accounts_lock:
+        data = _accounts_load()
+        sess = data["sessions"].get(digest)
+        if not sess or sess.get("expires_at", 0) <= time.time():
+            return None
+        rec = data["accounts"].get(sess["id"])
+        if not rec:
+            return None
+        refresh_enc = rec["refresh_enc"]
+    try:
+        refresh = _fernet().decrypt(refresh_enc.encode()).decode()
+    except Exception:
+        return None
+    access, access_exp = _exchange_refresh(refresh)
+    if not access:
+        return None
+    _access_cache[digest] = (access, access_exp)
+    return access
 
 
 # The device-flow (TV / limited-input) OAuth token is tied to the
@@ -1027,6 +1342,11 @@ def _ytm_authed(request):
     token = auth[7:].strip()
     if not token:
         return None
+    if token.startswith("sess_"):
+        # ID+password session: resolve to a Google access token here.
+        token = _resolve_session(token)
+        if not token:
+            return None
     return _TvAuthed(token)
 
 

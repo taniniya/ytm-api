@@ -125,7 +125,14 @@
   #authRow a{color:var(--ink); font-weight:700}
   #authRow button,#plRow button{height:30px; padding:0 14px; border-radius:999px;
     border:1.2px solid rgba(23,24,28,.4); background:rgba(255,255,255,.55);
-    font-size:11px; font-weight:600; color:var(--ink)}
+    font-size:11px; font-weight:600; color:var(--ink); white-space:nowrap}
+  #authForm{display:flex; gap:8px; align-items:center; flex-wrap:wrap}
+  #authForm input{height:30px; width:118px; border-radius:8px;
+    border:1.2px solid rgba(23,24,28,.4); background:rgba(255,255,255,.8);
+    padding:0 10px; font-size:12px; color:var(--ink)}
+  #authForm input:focus{outline:2px solid rgba(23,24,28,.55); outline-offset:1px}
+  #authPwLogin,#authRegister{background:var(--ink); color:#fff;
+    border-color:var(--ink)}
   #plRow button.on{background:var(--ink); color:#fff; border-color:var(--ink)}
 
   /* cover row */
@@ -207,13 +214,19 @@
   #likeBtn.on{color:#d61f5b}
   #likeBtn.on svg{fill:currentColor}
 
-  /* lyrics panel (over the wall, styled to the scene) */
-  #lyricsPanel{position:absolute; inset:0; z-index:20;
+  /* lyrics panel — beside the record, never over it (position/size are
+     set by layoutLyrics(): right of the disc on wide walls, below the
+     shrunken record on narrow portrait) */
+  #lyricsPanel{position:absolute; z-index:20; border-radius:14px;
+    border:1px solid rgba(23,24,28,.14);
+    box-shadow:0 24px 50px -22px rgba(23,24,28,.45);
     background:rgba(252,252,253,.94); backdrop-filter:blur(12px);
     -webkit-backdrop-filter:blur(12px); overflow-y:auto;
-    overscroll-behavior:contain; padding:26px 34px 60px;
+    overscroll-behavior:contain; padding:20px 22px 44px;
     opacity:0; pointer-events:none; transition:opacity .3s var(--ease);
     scrollbar-width:thin}
+  #ui.compact #lyricsPanel{padding:14px 16px 36px}
+  #ui.compact .ly-line{font-size:15px; padding:6px 10px}
   #lyricsPanel.open{opacity:1; pointer-events:auto}
   #lyClose{position:sticky; top:0; float:right; width:36px; height:36px;
     border-radius:50%; border:1.4px solid rgba(23,24,28,.4); font-size:15px;
@@ -314,7 +327,7 @@
      it 35° down-left onto the grooves. #armScale shrinks the whole
      drawing together with the disc on narrow walls. */
   #arm{position:absolute; z-index:13; width:0; height:0; opacity:0;
-    transition:opacity .5s var(--ease), transform .9s var(--ease);
+    transition:opacity .5s var(--ease), transform .35s linear;
     transform-origin:0 0; pointer-events:none}
   #arm.show{opacity:1}
   #armScale{position:absolute; left:0; top:0; width:0; height:0;
@@ -421,6 +434,14 @@
       </div>
       <div id="authRow">
         <span class="authMsg" id="authMsg"></span>
+        <span id="authForm">
+          <input id="authId" placeholder="ID" autocomplete="username" maxlength="32">
+          <input id="authPw" type="password" placeholder="パスワード"
+                 autocomplete="current-password">
+          <button id="authPwLogin">ID・パスワードでログイン</button>
+          <button id="authRegister" style="display:none">サーバーに登録</button>
+          <button id="authGoogle">Googleでログイン</button>
+        </span>
         <button id="authCancel" style="display:none">キャンセル</button>
         <button id="authLogout" style="display:none">ログアウト</button>
       </div>
@@ -537,18 +558,32 @@ function saveAuth(a) {
   else localStorage.removeItem(AUTH_KEY);
   refreshAuthUI();
 }
-const isLoggedIn = () => { const a = loadAuth(); return !!(a && a.refresh_token); };
+const isLoggedIn = () => { const a = loadAuth();
+  return !!(a && (a.refresh_token ||
+    (a.session_token && (a.expires_at || 0) * 1000 > Date.now()))); };
 function refreshAuthUI() {
   const on = isLoggedIn();
+  const a = loadAuth();
   $("loginBtn").classList.toggle("on", on);
   $("loginBtnLabel").textContent = on ? "ログイン中" : "ログイン";
   $("authLogout").style.display = on ? "" : "none";
+  /* Googleログイン中だけ「サーバーに登録」を出す（学校用ID/パスワード） */
+  const google = !!(a && a.refresh_token);
+  $("authRegister").style.display = google ? "" : "none";
+  $("authPwLogin").style.display = on ? "none" : "";
+  $("authGoogle").style.display = on ? "none" : "";
+  $("authId").style.display = a && a.session_token ? "none" : "";
+  $("authPw").style.display = a && a.session_token ? "none" : "";
 }
 async function authFetch(path, opts) {
   opts = opts || {};
   let a = loadAuth();
   if (!a) throw new Error("not logged in");
-  if (!a.access_token || (a.expires_at || 0) * 1000 < Date.now() + 60000) {
+  if (a.session_token) {
+    if ((a.expires_at || 0) * 1000 < Date.now() + 60000)
+      a = await refreshAuthToken(a);
+  } else if (!a.access_token ||
+             (a.expires_at || 0) * 1000 < Date.now() + 60000) {
     a = await refreshAuthToken(a);
   }
   const doFetch = (tok) => fetch(apiBase() + path, {
@@ -557,15 +592,37 @@ async function authFetch(path, opts) {
       opts.body ? { "Content-Type": "application/json" } : {}),
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
-  let r = await doFetch(a.access_token);
+  let r;
+  try {
+    r = await doFetch(a.session_token || a.access_token);
+  } catch (e) {                     /* 通信失敗 → 少し待って1回だけ再試行 */
+    await new Promise((res) => setTimeout(res, 3000));
+    r = await doFetch(a.session_token || a.access_token);
+  }
   if (r.status === 401) {           /* 期限切れ → リフレッシュして1回だけ再試行 */
     a = await refreshAuthToken(loadAuth());
-    r = await doFetch(a.access_token);
+    r = await doFetch(a.session_token || a.access_token);
   }
-  if (!r.ok) throw new Error("API " + r.status);
+  if (!r.ok) {
+    let detail = "";
+    try { detail = (await r.json()).error || ""; } catch (e) {}
+    throw new Error("API " + r.status + (detail ? ": " + detail : ""));
+  }
   return r.json();
 }
 async function refreshAuthToken(a) {
+  if (a && a.session_token) {
+    const r = await fetch(apiBase() + "/auth/session-refresh", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_token: a.session_token }),
+    });
+    if (!r.ok) { saveAuth(null);
+      throw new Error("ログインが切れました。ID・パスワードで再ログインしてね"); }
+    const d = await r.json();
+    a.session_token = d.session_token; a.expires_at = d.expires_at;
+    saveAuth(a);
+    return a;
+  }
   const r = await fetch(apiBase() + "/auth/refresh", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ refresh_token: a.refresh_token }),
@@ -589,11 +646,21 @@ function hideAuthRow() {
   layout();
   if (authPollTimer) { clearInterval(authPollTimer); authPollTimer = null; }
 }
-async function startLogin() {
-  if (isLoggedIn()) {
-    showAuthRow("YouTube Musicにログイン中。いいねは本アカウントと同期されるよ", false);
-    return;
+function startLogin() {
+  if ($("authRow").classList.contains("show")) { hideAuthRow(); return; }
+  const a = loadAuth();
+  if (a && a.session_token && isLoggedIn()) {
+    showAuthRow("ID「" + (a.account_id || "") +
+      "」でログイン中。いいねは本アカウントと同期されるよ", false);
+  } else if (isLoggedIn()) {
+    showAuthRow("YouTube Musicにログイン中。学校用にIDとパスワードを" +
+      "決めて「サーバーに登録」しておくと、学校ではGoogleなしで入れるよ", false);
+  } else {
+    showAuthRow("学校ではID・パスワード、家ではGoogleログインが使えるよ", false);
   }
+  refreshAuthUI();
+}
+async function startGoogleLogin() {
   showAuthRow("ログインコードを取得中…", true);
   let code;
   try {
@@ -627,7 +694,7 @@ async function startLogin() {
       if (d.status === "pending") return;
       if (!r.ok || !d.access_token) throw new Error(d.error || ("API " + r.status));
       hideAuthRow();
-      saveAuth({ access_token: d.access_token, refresh_token: d.refresh_token,
+      saveAuth({ type: "google", access_token: d.access_token, refresh_token: d.refresh_token,
                  expires_at: d.expires_at });
       setHint("ログインしました ✓ いいねを同期中…");
       syncLikedFromAccount();
@@ -638,8 +705,64 @@ async function startLogin() {
   }, interval);
 }
 $("loginBtn").addEventListener("click", startLogin);
+$("authGoogle").addEventListener("click", startGoogleLogin);
+function warnIfHttpApi() {
+  if (/^http:\/\//.test(apiBase()))
+    return confirm("APIがhttp接続です。パスワードが暗号化されずに" +
+      "流れます。続けますか？（学校用はhttpsのAPI推奨）");
+  return true;
+}
+async function authPost(path, body) {
+  const r = await fetch(apiBase() + path, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  let d = {};
+  try { d = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error(d.error || ("API " + r.status));
+  return d;
+}
+$("authPwLogin").addEventListener("click", async () => {
+  const id = $("authId").value.trim(), pw = $("authPw").value;
+  if (!id || !pw) { setHint("IDとパスワードを入れてね"); return; }
+  if (!warnIfHttpApi()) return;
+  try {
+    const d = await authPost("/auth/password", { id: id, password: pw });
+    $("authPw").value = "";
+    saveAuth({ type: "session", session_token: d.session_token,
+               expires_at: d.expires_at, account_id: d.id });
+    hideAuthRow();
+    setHint(d.warning || "ログインしました ✓ いいねを同期中…");
+    syncLikedFromAccount();
+  } catch (e) { setHint("ログインに失敗: " + e.message); }
+});
+$("authPw").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter") return;
+  if (isLoggedIn()) $("authRegister").click();
+  else $("authPwLogin").click();
+});
+$("authRegister").addEventListener("click", async () => {
+  const a = loadAuth();
+  if (!a || !a.refresh_token) {
+    setHint("先にGoogleでログインしてから登録してね"); return;
+  }
+  const id = $("authId").value.trim(), pw = $("authPw").value;
+  if (!id || !pw) { setHint("登録するIDとパスワードを入れてね"); return; }
+  if (!warnIfHttpApi()) return;
+  try {
+    await authPost("/auth/register",
+      { id: id, password: pw, refresh_token: a.refresh_token });
+    $("authPw").value = "";
+    setHint("登録しました ✓ 学校ではID「" + id +
+            "」とパスワードでログインできるよ");
+  } catch (e) { setHint("登録に失敗: " + e.message); }
+});
 $("authCancel").addEventListener("click", hideAuthRow);
 $("authLogout").addEventListener("click", () => {
+  const a = loadAuth();
+  if (a && a.session_token)
+    authPost("/auth/logout", { session_token: a.session_token })
+      .catch(() => {});
   saveAuth(null); hideAuthRow();
   $("plRow").classList.remove("show");
   setHint("ログアウトしました（ローカルのいいねは残るよ）");
@@ -873,6 +996,7 @@ function layout() {
   const want = Math.min(collection.length, fit);
   if (want !== shelfCount) { shelfCount = want; buildShelf(); }
   if (pulledIdx >= 0) placePulled(false);
+  if (typeof layoutLyrics === "function") layoutLyrics();
   updateRow(false);
 }
 window.addEventListener("resize", layout);
@@ -1011,19 +1135,49 @@ function hideTip() { $("tip").classList.remove("show"); }
 const ICON_PLAY = '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>';
 const ICON_PAUSE = '<svg viewBox="0 0 24 24"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>';
 
+const lyricsOpen = () => $("lyricsPanel").classList.contains("open");
 function groupGeom() {
-  /* 狭い壁ではスリーブ+バイナルの組を縮小し、見えている壁に収める */
+  /* 狭い壁ではスリーブ+バイナルの組を縮小し、見えている壁に収める。
+     歌詞を開いた狭幅ではさらに縮めて、歌詞をレコードの下に出す */
   const compactG = uiW < 700;
-  const size = compactG ? 208 : 260;
-  const disc = compactG ? 188 : 236;
-  const slide = compactG ? 92 : 128;
+  const ly = lyricsOpen() && compactG;
+  const size = ly ? 156 : compactG ? 208 : 260;
+  const disc = ly ? 140 : compactG ? 188 : 236;
+  const slide = ly ? 68 : compactG ? 92 : 128;
   return { size: size, disc: disc, slide: slide, g: disc / 236 };
 }
 function sleeveHome() {
-  /* スリーブの定位置（見えている壁の中心 −30px、壁上端から 143px 下） */
-  const cx = uiX0 + uiW / 2 - 30;
+  /* スリーブの定位置（見えている壁の中心 −30px、壁上端から 143px 下）。
+     広い壁で歌詞を開いたら組ごと左へ寄せ、右側に歌詞の場所を作る */
+  let cx = uiX0 + uiW / 2 - 30;
+  if (lyricsOpen() && uiW >= 860) cx -= 170;
   const size = groupGeom().size;
-  return { cx: cx, left: cx - size / 2, top: 205, size: size };
+  const top = lyricsOpen() && uiW < 700 ? 172 : 205;
+  return { cx: cx, left: cx - size / 2, top: top, size: size };
+}
+function layoutLyrics() {
+  const p = $("lyricsPanel");
+  const bottomOff = Math.max(0, (uiY0 + uiH) - 520);
+  if (!lyricsOpen()) { $("titleBlock").style.visibility = ""; return; }
+  const h = sleeveHome(), gm = groupGeom();
+  if (uiW >= 860) {
+    /* レコードの右横 */
+    const discRight = (h.cx - uiX0) + gm.slide + gm.disc / 2;
+    const left = discRight + 36;
+    p.style.left = left + "px";
+    p.style.width = Math.max(240, uiW - left - 14) + "px";
+    p.style.top = "118px";
+    p.style.height = Math.max(180, uiH - 118 - bottomOff - 78) + "px";
+    $("titleBlock").style.visibility = "";
+  } else {
+    /* 狭幅: 縮めたレコードの下（被せない）。タイトルは隠して場所を空ける */
+    const top = (h.top - uiY0) + h.size + 12;
+    p.style.left = "14px";
+    p.style.width = (uiW - 28) + "px";
+    p.style.top = top + "px";
+    p.style.height = Math.max(110, uiH - top - bottomOff - 62) + "px";
+    $("titleBlock").style.visibility = "hidden";
+  }
 }
 function placePulled(animate) {
   const gm = groupGeom();
@@ -1045,8 +1199,19 @@ function placePulled(animate) {
   arm.style.top = (ccy - 95 * gm.g) + "px";
   $("armScale").style.transform = "scale(" + gm.g + ")";
 }
-function setArm(playing) {
-  $("arm").style.transform = "rotate(" + (playing ? 27 : -8) + "deg)";
+/* 針は曲の最初は外周、終わりに向けて内周へ。角度は実測ジオメトリから:
+   rotate 10deg で針先 r≈110（外周）、37deg で r≈52（ラベル手前）。
+   一時停止ではその場に留まり、シークで即追従する */
+function updateArm() {
+  const arm = $("arm");
+  if (pulledIdx < 0 || !current) {
+    arm.style.transform = "rotate(-8deg)";   /* 待機位置（盤の外） */
+    return;
+  }
+  let dur = (audio.duration && isFinite(audio.duration))
+    ? audio.duration : (current.duration || 0);
+  const p = dur > 0 ? clamp(audio.currentTime / dur, 0, 1) : 0;
+  arm.style.transform = "rotate(" + (10 + 27 * p).toFixed(2) + "deg)";
 }
 
 function pullTrack(i, startRect) {
@@ -1102,12 +1267,13 @@ function pullTrack(i, startRect) {
   refreshLikeUI();
 
   placePulled(false);
+  updateArm();            /* 新しい曲は針を外周へ戻す */
   /* バイナルはスリーブが着地するまで隠す（空中で先に見えないように） */
   disc.getAnimations().forEach((a) => a.cancel());
   disc.style.transform = "translateX(0px)";
   disc.style.display = "none";
   arm.classList.remove("show");
-  setArm(wantPlay);
+  updateArm();
   sleeve.style.display = "block";
 
   const from = startRect || { left: h.left, top: h.top, width: h.size, height: h.size };
@@ -1221,7 +1387,7 @@ function resetPulled() {
   $("sleeve").style.display = "none";
   $("disc").style.display = "none";
   $("arm").classList.remove("show");
-  setArm(false);
+  updateArm();
   $("titleBlock").classList.remove("show");
   $("playerCard").classList.remove("show");
   closeLyrics();
@@ -1268,7 +1434,7 @@ audio.addEventListener("play", () => {
   $("playBtn").innerHTML = ICON_PAUSE;
   $("disc").classList.add("playing");
   $("pcEq").classList.add("playing");
-  setArm(true);
+  updateArm();
   msPlayback("playing");
 });
 audio.addEventListener("pause", () => {
@@ -1276,14 +1442,19 @@ audio.addEventListener("pause", () => {
   $("playBtn").innerHTML = ICON_PLAY;
   $("disc").classList.remove("playing");
   $("pcEq").classList.remove("playing");
-  setArm(false);
+  updateArm();
   msPlayback("paused");
 });
 audio.addEventListener("ended", () => {
+  updateArm();            /* 内周まで来た状態を見せてから次曲へ */
   if (pulledIdx + 1 < collection.length) step(1);
 });
 audio.addEventListener("error", () => { if (current) setHint("読み込みエラー。次の曲を試してね"); });
-audio.addEventListener("timeupdate", () => { highlightLyric(); msPosition(); });
+audio.addEventListener("timeupdate",
+  () => { highlightLyric(); msPosition(); updateArm(); });
+audio.addEventListener("seeked", updateArm);
+audio.addEventListener("loadedmetadata", updateArm);
+audio.addEventListener("durationchange", updateArm);
 
 /* /track でメタ情報を補完（duration が無い場合など） */
 async function loadTrackMeta(t) {
@@ -1514,9 +1685,14 @@ function highlightLyric() {
 function toggleLyrics() {
   const p = $("lyricsPanel");
   const open = p.classList.toggle("open");
+  layout();               /* レコードを寄せて歌詞を横（狭幅は下）へ */
   if (open) { renderLyrics(); highlightLyric(); }
 }
-function closeLyrics() { $("lyricsPanel").classList.remove("open"); }
+function closeLyrics() {
+  if (!$("lyricsPanel").classList.contains("open")) return;
+  $("lyricsPanel").classList.remove("open");
+  layout();
+}
 $("lyClose").addEventListener("click", closeLyrics);
 
 /* ---------------- Media Session API（旧プレイヤーと同一） ---------------- */

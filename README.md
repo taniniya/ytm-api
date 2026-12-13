@@ -58,6 +58,7 @@ systemd で常駐させる場合は [systemd/ytm-api.service](systemd/ytm-api.se
 | `YTM_LANGUAGE` / `YTM_LOCATION` | `ja` / `JP` | 検索結果の言語・地域 |
 | `CORS_ORIGINS` | `*` | 許可オリジン（カンマ区切り） |
 | `YTM_CLIENT_SECRET_JSON` | - | ログイン用 OAuth クライアント JSON のパス |
+| `YTM_ACCOUNTS_FILE` / `YTM_ACCOUNTS_KEY_FILE` | `./accounts.json` / `./accounts.key` | ID・パスワードログインの保存先（0600） |
 | `HOME_STREAM_BASE` / `HOME_STREAM_TOKEN` | - | ストリーム中継先とそのトークン |
 | `RELAY_TOKEN` | - | 中継を受ける側で必須にするトークン |
 
@@ -80,6 +81,16 @@ OAuth クライアントを用意します（無料）。
 
 トークンはクライアント側（プレイヤーの localStorage）にだけ
 保存され、サーバーには保存・記録されません。
+
+### ID・パスワードログイン（任意）
+
+Google にサインインできない環境（学校等）向けに、サーバー登録型の
+ID・パスワードログインもあります。Google ログイン済みのプレイヤーで
+ID とパスワードを決めて「サーバーに登録」すると、以後 ID・パスワード
+だけで同じアカウントのいいね・プレイリストが使えます。refresh token は
+暗号化して `accounts.json`（0600、キーは `accounts.key`）に保存され、
+パスワードはハッシュのみ保存されます。**パスワードを送るため HTTPS
+での公開が必須**です。詳細は [docs/API.md](docs/API.md) 参照。
 
 ## ストリーム中継（任意）
 
