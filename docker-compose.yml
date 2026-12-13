@@ -1,0 +1,15 @@
+services:
+  ytm-api:
+    build: .
+    container_name: ytm-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # 任意: 言語/地域 (既定 ja / JP)
+      YTM_LANGUAGE: ja
+      YTM_LOCATION: JP
+      # ログインを使う場合: OAuthクライアントJSONのパス (下の volumes 参照)
+      # YTM_CLIENT_SECRET_JSON: /run/secrets/client_secret.json
+    # volumes:
+    #   - ./client_secret.json:/run/secrets/client_secret.json:ro
