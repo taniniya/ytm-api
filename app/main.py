@@ -882,10 +882,14 @@ def _ytm_authed(request):
               "scope": "https://www.googleapis.com/auth/youtube",
               "token_type": "Bearer",
               "expires_at": int(time.time()) + 3600, "expires_in": 3600},
+        oauth_credentials=_oauth_creds(),
         language=YTM_LANGUAGE, location=YTM_LOCATION)
 
 
 def _me_error(e):
+    # Log the real exception (type+message only, never the token) so a
+    # 502 is diagnosable from the journal instead of guesswork.
+    print("me/* error: %s: %s" % (type(e).__name__, e), flush=True)
     if "401" in str(e) or "403" in str(e):
         return JSONResponse({"error": "auth_expired"}, status_code=401)
     return JSONResponse({"error": "request failed: %s" % e},
