@@ -110,6 +110,14 @@ bot 判定でブロックすることがあります（`/stream` が 502、
 Cloudflare Tunnel、ポート開放等）は各自の環境に合わせてください。
 `RELAY_TOKEN` は必ず設定してください。
 
+## bot壁対策
+
+自宅IPでも音楽トラック抽出が bot 判定 (LOGIN_REQUIRED) で
+全滅することがあります。OAuth2デバイス承認 + tv_samsung +
+signatureTimestamp 8桁化 + yt-dlp-ejs の組み合わせと実測結果を
+[docs/BOTWALL.md](docs/BOTWALL.md) にまとめました。
+`YTM_YTDLP_OAUTH_CACHE_DIR` / `YTM_NODE_BIN` で有効化できます。
+
 ## 注意
 
 - これは非公式ツールです。YouTube / YouTube Music の利用規約の

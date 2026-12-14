@@ -4,3 +4,6 @@ ytmusicapi==1.12.*
 yt-dlp>=2025.1.1
 httpx==0.28.*
 cryptography>=42
+yt-dlp-ejs
+bgutil-ytdlp-pot-provider
+yt-dlp-youtube-oauth2

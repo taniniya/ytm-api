@@ -13,3 +13,13 @@ services:
       # YTM_CLIENT_SECRET_JSON: /run/secrets/client_secret.json
     # volumes:
     #   - ./client_secret.json:/run/secrets/client_secret.json:ro
+
+  # 任意: POトークンプロバイダ (bot壁対策、docs/BOTWALL.md 参照)
+  # docker compose --profile bgutil up -d
+  bgutil:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    container_name: bgutil-pot
+    restart: unless-stopped
+    profiles: ["bgutil"]
+    ports:
+      - "127.0.0.1:4416:4416"

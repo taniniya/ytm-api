@@ -424,9 +424,28 @@ _YTDLP_BIN = (shutil.which("yt-dlp")
               or os.path.join(os.path.dirname(sys.executable), "yt-dlp"))
 
 
-def _ytdlp_args(vid, client=None, nocheck=False):
+# Optional bot-wall countermeasures (see docs/BOTWALL.md):
+# YTM_YTDLP_OAUTH_CACHE_DIR: yt-dlp cache dir holding a youtube-oauth2
+#   token (device-flow approved). When present, an authenticated
+#   tv_samsung attempt runs first.
+# YTM_NODE_BIN: Node.js binary for yt-dlp-ejs challenge solving.
+_OAUTH_CACHE_DIR = os.environ.get("YTM_YTDLP_OAUTH_CACHE_DIR", "")
+_NODE_BIN = os.environ.get("YTM_NODE_BIN", "")
+
+
+def _oauth_ready():
+    return bool(_OAUTH_CACHE_DIR) and os.path.exists(os.path.join(
+        _OAUTH_CACHE_DIR, "youtube-oauth2", "token_data.json"))
+
+
+def _ytdlp_args(vid, client=None, nocheck=False, oauth=False):
     args = [_YTDLP_BIN, "-g", "-f", _YTDLP_FMT,
             "--no-warnings", "--socket-timeout", "10"]
+    if _NODE_BIN and os.path.exists(_NODE_BIN):
+        args += ["--js-runtimes", "node:" + _NODE_BIN]
+    if oauth and _oauth_ready():
+        args += ["--username", "oauth2", "--password", "",
+                 "--cache-dir", _OAUTH_CACHE_DIR]
     if client:
         args += ["--extractor-args", "youtube:player_client=" + client]
     if nocheck:
@@ -437,14 +456,26 @@ def _ytdlp_args(vid, client=None, nocheck=False):
     return args
 
 
-def _ytdlp_extract(vid, client=None, nocheck=False, timeout=20):
+def _ytdlp_extract(vid, client=None, nocheck=False, timeout=20, oauth=False):
     """One yt-dlp -g attempt; returns the URL or None."""
-    out = subprocess.run(_ytdlp_args(vid, client, nocheck),
+    out = subprocess.run(_ytdlp_args(vid, client, nocheck, oauth),
                          capture_output=True, text=True, timeout=timeout)
     lines = (out.stdout or "").strip().splitlines()
     if lines and lines[0].startswith("http"):
         return lines[0]
     return None
+
+
+def _url_fetchable(url):
+    """Extracted googlevideo URLs can still 403 on fetch (GVS/bot
+    wall); only accept URLs that actually serve bytes."""
+    try:
+        with make_client(timeout=15) as c:
+            with c.stream("GET", url, headers={
+                    "User-Agent": UA, "Range": "bytes=0-0"}) as r:
+                return r.status_code in (200, 206)
+    except Exception:
+        return False
 
 
 def stream_url(vid):
@@ -459,17 +490,21 @@ def stream_url(vid):
     # 4h. (The tv client is diagnosable via /debug/extract.)
     deadline = time.time() + 45
     url = None
-    for client in (None, "ios", "android"):
+    attempts = ((("tv_samsung", True), (None, False), ("ios", False),
+                 ("android", False)) if _oauth_ready()
+                else ((None, False), ("ios", False), ("android", False)))
+    for client, oauth in attempts:
         remaining = deadline - time.time()
         if remaining <= 2:
             break
         try:
-            url = _ytdlp_extract(vid, client=client,
-                                 timeout=min(20, remaining))
+            url = _ytdlp_extract(vid, client=client, oauth=oauth,
+                                 timeout=min(25, remaining))
         except Exception:
             url = None
-        if url:
+        if url and _url_fetchable(url):
             break
+        url = None
     if not url:
         remaining = deadline - time.time()
         if remaining > 2:
